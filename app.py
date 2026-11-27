@@ -1,3 +1,4 @@
+from transcription.audio_transcriber import extract_with_three_tiers
 """YouTube Studio AI — Extract, Organize, Store, Export to PDF, and Query Videos."""
 
 import json
@@ -74,12 +75,14 @@ with st.sidebar:
             langs = ("en", "en-US", "ar") if preferred_lang.startswith("Auto") else (preferred_lang,)
             with st.spinner("Extracting transcript and metadata..."):
                 try:
-                    transcript = extract_transcript(youtube_url, languages=langs, fallback_to_any=True)
+                    result = extract_with_three_tiers(url=youtube_url, db=db, languages=langs, api_key=active_api_key, model=selected_model)
+                    transcript = result.transcript
+                    st.info(f"Source: {result.source_label}")
                     save_transcript_json(transcript)
                     title, channel = fetch_video_metadata(transcript.video_id)
 
                     organized = ""
-                    if auto_organize and active_api_key:
+                    if auto_organize and active_api_key and result.tier != 1:
                         with st.spinner("Organizing transcript with Gemini..."):
                             agent = YouTubeKnowledgeAgent(api_key=active_api_key, model=selected_model)
                             organized = agent.organize_transcript(transcript, title=title)

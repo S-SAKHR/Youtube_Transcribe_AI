@@ -1,10 +1,11 @@
-"""Gemini-powered AI agent for extracting, summarizing, and querying YouTube transcripts."""
+"""Gemini-powered AI agent for organizing, summarizing, and querying YouTube transcripts."""
 
 from pathlib import Path
 from typing import Sequence
 
 from google import genai
 from google.genai import types
+import requests
 
 from config.settings import DEFAULT_MODEL, get_gemini_api_key
 from transcription.youtube_extractor import (
@@ -14,13 +15,24 @@ from transcription.youtube_extractor import (
     save_transcript_json,
 )
 
-SYSTEM_PROMPT = """You are YouTube Transcribe AI, a precise research and study assistant.
-Answer the user's question using ONLY the provided timestamped YouTube transcript.
+QA_SYSTEM_PROMPT = """You are YouTube Transcribe AI, a rigorous medical and scientific study assistant.
+Answer the user's question strictly from the provided timestamped YouTube transcript.
 Rules:
 1. Respond in the same language as the user's question (English or Arabic) unless asked otherwise.
-2. Always cite exact timestamps from the transcript in [MM:SS] or [HH:MM:SS] format to support your answer.
-3. If the transcript does not contain the answer, clearly state that the video does not cover that topic—never invent facts.
-4. Structure medical, scientific, or technical explanations clearly with concise bullet points."""
+2. Cite exact timestamps from the transcript in [MM:SS] or [HH:MM:SS] format for every factual claim.
+3. If the user asks about a term (for example, "What is myocardium?" during a lecture on myocardial infarction):
+   - First extract every mention, definition, or clinical context of that term from the transcript with timestamps.
+   - If the speaker mentions the term without defining it directly, explicitly state what context the video provides and note that the speaker did not give a standalone definition in the script.
+4. Never fabricate facts that are not supported by the transcript.
+5. Format explanations cleanly using bold key terms and concise bullet points."""
+
+ORGANIZE_SYSTEM_PROMPT = """You are an expert academic editor transforming raw YouTube captions into a clean, readable, study-ready document.
+Rules:
+1. Preserve 100% of the speaker's technical accuracy and meaning; never invent new facts.
+2. Fix fragmented caption line breaks and punctuation into smooth, readable paragraphs.
+3. Group the content into logical sections with clear Markdown headings (### Section Title [MM:SS - MM:SS]).
+4. Include a short "Executive Overview" at the top and a "Key Concepts & Terminology" bullet list at the end with [MM:SS] citations.
+5. Write in the exact same language as the video transcript (Arabic for Arabic videos, English for English videos)."""
 
 
 def format_seconds(seconds: float) -> str:
@@ -41,6 +53,24 @@ def build_timestamped_transcript(transcript: ExtractedTranscript) -> str:
         if clean:
             lines.append(f"[{format_seconds(seg.start)}] {clean}")
     return "\n".join(lines)
+
+
+def fetch_video_metadata(video_id: str) -> tuple[str, str]:
+    """Fetch video title and channel name via YouTube oEmbed without requiring an API key."""
+    fallback = (f"YouTube Lecture ({video_id})", "Unknown Channel")
+    try:
+        response = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+            timeout=5,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        title = str(payload.get("title", "")).strip() or fallback[0]
+        channel = str(payload.get("author_name", "")).strip() or fallback[1]
+        return title, channel
+    except Exception:
+        return fallback
 
 
 class YouTubeKnowledgeAgent:
@@ -64,6 +94,29 @@ class YouTubeKnowledgeAgent:
         transcript = extract_transcript(url, languages=languages, fallback_to_any=True)
         saved_path = save_transcript_json(transcript)
         return transcript, saved_path
+
+    def organize_transcript(
+        self,
+        transcript: ExtractedTranscript,
+        title: str = "",
+    ) -> str:
+        """Transform a raw caption transcript into a beautifully structured study document."""
+        transcript_text = build_timestamped_transcript(transcript)
+        prompt = (
+            f"Video Title: {title or transcript.video_id}\n"
+            f"Language: {transcript.language} ({transcript.language_code})\n\n"
+            f"RAW TIMESTAMPED TRANSCRIPT:\n{transcript_text}"
+        )
+
+        response = self.client.models.generate_content(
+            model=self.model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=ORGANIZE_SYSTEM_PROMPT,
+                temperature=0.2,
+            ),
+        )
+        return response.text or "Could not organize transcript."
 
     def ask_question(
         self,
@@ -94,19 +147,8 @@ class YouTubeKnowledgeAgent:
             model=self.model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.2,
+                system_instruction=QA_SYSTEM_PROMPT,
+                temperature=0.15,
             ),
         )
         return response.text or "No response returned by Gemini."
-
-    def summarize_video(self, transcript: ExtractedTranscript) -> str:
-        """Produce structured study notes and timestamped chapters for the lecture."""
-        prompt = (
-            "Create structured study notes from this lecture transcript:\n"
-            "1. Core Objective (2 sentences)\n"
-            "2. Key Concepts & Definitions (bullet points with [MM:SS] timestamps)\n"
-            "3. Timestamped Chapter Outline\n"
-            "Write in the same language as the transcript."
-        )
-        return self.ask_question(prompt, transcript)
